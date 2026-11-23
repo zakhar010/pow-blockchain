@@ -1,0 +1,49 @@
+# Binaries and compiled files
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/bin/
+/dist/
+main
+
+# Test and coverage files
+coverage/
+coverage.txt
+coverage.out
+coverage.html
+*.coverprofile
+*.prof
+
+# Logs and temporary files
+*.log
+/tmp/
+/temp/
+*.tmp
+*.bak
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# IDE and editor files
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
