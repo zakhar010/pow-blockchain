@@ -34,7 +34,7 @@ func TestRejectInvalidBlock(t *testing.T) {
 		t.Fatalf("failed to create chain: %v", err)
 	}
 
-	block, err := chain.MineNextBlock(
+	block, err := chain.MineBlockOnBestTip(
 		"original data",
 		genesisTimestamp+TargetBlockTime,
 	)
@@ -80,7 +80,7 @@ func TestMineNextBlockDoesNotMutateChain(t *testing.T) {
 	before := chain.Blocks()
 	timestamp := before[len(before)-1].Header.Timestamp + 1
 
-	if _, err := chain.MineNextBlock("test data", timestamp); err != nil {
+	if _, err := chain.MineBlockOnBestTip("test data", timestamp); err != nil {
 		t.Fatalf("block mining error: %v", err)
 	}
 
@@ -91,14 +91,14 @@ func TestMineNextBlockDoesNotMutateChain(t *testing.T) {
 
 func TestAddBlock(t *testing.T) {
 	chain, err := NewChain()
-	
+
 	if err != nil {
 		t.Fatalf("chain creation error: %v", err)
 	}
 
 	timestamp := chain.Blocks()[len(chain.Blocks())-1].Header.Timestamp + 1
-	
-	block, err  := chain.MineNextBlock("block 1", timestamp)
+
+	block, err := chain.MineBlockOnBestTip("block 1", timestamp)
 
 	if err != nil {
 		t.Fatalf("block mining error - %v", err)
@@ -126,12 +126,12 @@ func TestAddBlock(t *testing.T) {
 
 func TestAddBlockRejectsDuplicate(t *testing.T) {
 	chain, err := NewChain()
-	
+
 	if err != nil {
 		t.Fatalf("chain creation error: %v", err)
 	}
 
-	block, err := chain.MineNextBlock("duplicate", chain.Blocks()[0].Header.Timestamp+1)
+	block, err := chain.MineBlockOnBestTip("duplicate", chain.Blocks()[0].Header.Timestamp+1)
 
 	if err != nil {
 		t.Fatalf("block mining error - %v", err)
@@ -158,11 +158,79 @@ func TestEmptyChainOperationsFail(t *testing.T) {
 		t.Error("Validate() accepted empty chain")
 	}
 
-	if _, err := chain.MineNextBlock("data", 1); err == nil {
+	if _, err := chain.MineBlockOnBestTip("data", 1); err == nil {
 		t.Error("MineNextBlock() accepted empty chain")
 	}
-	
+
 	if err := chain.AddBlock(Block{}); err == nil {
 		t.Error("AddBlock() accepted empty chain")
+	}
+}
+func TestForkChoiceAcrossRetarget(t *testing.T) {
+	chain, err := NewChain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	extend := func(parent Block, data string, spacing int64) Block {
+		t.Helper()
+		block, err := chain.MineNextBlock(parent.Hash(), data, parent.Header.Timestamp+spacing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := chain.AddBlock(block); err != nil {
+			t.Fatal(err)
+		}
+		return block
+	}
+	slow, fast := genesisBlock(), genesisBlock()
+	for range RetargetInterval {
+		slow = extend(slow, "slow", TargetBlockTime)
+		fast = extend(fast, "fast", 1)
+	}
+	if chain.bestTip.Block != slow {
+		t.Fatal("equal work displaced the existing tip")
+	}
+	for range 2 {
+		slow = extend(slow, "slow", TargetBlockTime)
+	}
+	if slow.Header.Target != InitialTarget() {
+		t.Fatal("steady block spacing changed difficulty")
+	}
+	fast = extend(fast, "fast", 1)
+	blocks := chain.Blocks()
+	if len(blocks) != RetargetInterval+2 || blocks[len(blocks)-1] != fast {
+		t.Fatal("shorter branch with greater work did not become active")
+	}
+	if err := chain.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidateRejectsBrokenTree(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		corrupt func(*Chain)
+	}{
+		{"missing genesis", func(c *Chain) { delete(c.blockIndex, genesisHash) }},
+		{"unindexed parent", func(c *Chain) { copy := *c.genesis; c.bestTip.Parent = &copy }},
+		{"incorrect height", func(c *Chain) { c.bestTip.Height++ }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, err := NewChain()
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, err := c.MineBlockOnBestTip("child", genesisTimestamp+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.AddBlock(block); err != nil {
+				t.Fatal(err)
+			}
+			test.corrupt(c)
+			if err := c.Validate(); err == nil {
+				t.Fatal("Validate accepted a broken tree")
+			}
+		})
 	}
 }

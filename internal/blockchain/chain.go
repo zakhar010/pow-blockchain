@@ -3,7 +3,7 @@ package blockchain
 import (
 	"errors"
 	"fmt"
-	"slices"
+	"math/big"
 	"time"
 )
 
@@ -12,38 +12,54 @@ const (
 )
 
 type Chain struct {
-	blocks []Block
+	blockIndex map[Hash]*BlockNode
+	genesis    *BlockNode
+	bestTip    *BlockNode
 }
 
 func NewChain() (*Chain, error) {
-	genesis := genesisBlock()
-
-	if genesis.Hash() != genesisHash {
-		return nil, errors.New("invalid genesis block hash")
-	}
-
-	if !meetsTarget(genesis.Hash(), genesis.Header.Target) {
-		return nil, errors.New("genesis block does not meet target")
-	}
+	genesisNode := newGenesisNode()
 
 	return &Chain{
-		blocks: []Block{genesis},
+		blockIndex: map[Hash]*BlockNode{genesisNode.Block.Hash(): genesisNode},
+		genesis:    genesisNode,
+		bestTip:    genesisNode,
 	}, nil
 }
 
+// Blocks returns the active chain in order from genesis to the best tip.
 func (c *Chain) Blocks() []Block {
-	return slices.Clone(c.blocks)
+	blocks := make([]Block, c.Len())
+	if len(blocks) > 0 {
+		for node := c.bestTip; node != nil; node = node.Parent {
+			blocks[node.Height] = node.Block
+		}
+	}
+	return blocks
 }
 
-func (c *Chain) MineNextBlock(data string, timestamp int64) (Block, error) {
-	if (c.blocks == nil) || len(c.blocks) == 0 {
+func (c *Chain) MineBlockOnBestTip(data string, timestamp int64) (Block, error) {
+	if c == nil || c.bestTip == nil {
 		return Block{}, errors.New("chain is empty")
 	}
 
-	previousBlock := c.blocks[len(c.blocks)-1]
+	parentHash := c.bestTip.Block.Hash()
+
+	return c.MineNextBlock(parentHash, data, timestamp)
+}
+
+func (c *Chain) MineNextBlock(parentHash Hash, data string, timestamp int64) (Block, error) {
+	if c == nil || len(c.blockIndex) == 0 {
+		return Block{}, errors.New("chain is empty")
+	}
+
+	parent, exists := c.blockIndex[parentHash]
+	if !exists {
+		return Block{}, fmt.Errorf("parent block with hash %x not found", parentHash)
+	}
 
 	if err := validateTimestamp(
-		previousBlock.Header.Timestamp,
+		parent.Block.Header.Timestamp,
 		timestamp,
 	); err != nil {
 		return Block{}, err
@@ -58,8 +74,8 @@ func (c *Chain) MineNextBlock(data string, timestamp int64) (Block, error) {
 
 	block, err := mineBlock(
 		data,
-		previousBlock.Hash(),
-		c.RequiredTarget(),
+		parent.Block.Hash(),
+		requiredTarget(parent),
 		timestamp,
 	)
 
@@ -71,123 +87,180 @@ func (c *Chain) MineNextBlock(data string, timestamp int64) (Block, error) {
 }
 
 func (c *Chain) AddBlock(block Block) error {
-	if len(c.blocks) == 0 {
+	if c == nil || c.bestTip == nil || len(c.blockIndex) == 0 {
 		return errors.New("chain is empty")
 	}
 
-	if err := c.validateNextBlock(block); err != nil {
+	hash := block.Hash()
+
+	if _, exists := c.blockIndex[hash]; exists {
+		return fmt.Errorf("block with hash %x already exists in the chain", hash)
+	}
+
+	parent, exists := c.blockIndex[block.Header.PreviousHash]
+	if !exists || parent == nil {
+		return fmt.Errorf("parent block with hash %x not found", block.Header.PreviousHash)
+	}
+
+	if err := validateConsensus(block, parent); err != nil {
 		return err
 	}
 
-	c.blocks = append(c.blocks, block)
+	node, err := newBlockNode(block, parent)
+
+	if err != nil {
+		return fmt.Errorf("failed to create block node: %v", err)
+	}
+
+	c.blockIndex[hash] = node
+
+	if node.ChainWork.Cmp(c.bestTip.ChainWork) > 0 {
+		c.bestTip = node
+	}
+
 	return nil
 }
 
 func (c *Chain) Len() int {
-	return len(c.blocks)
+	if c == nil || c.bestTip == nil {
+		return 0
+	}
+	return int(c.bestTip.Height) + 1
 }
 
 func (c *Chain) Validate() error {
-	if len(c.blocks) == 0 {
+	if c == nil || c.bestTip == nil || len(c.blockIndex) == 0 {
 		return errors.New("chain is empty")
 	}
 
-	if c.blocks[0] != genesisBlock() {
+	if c.genesis == nil || c.blockIndex[genesisHash] != c.genesis {
+		return errors.New("missing genesis block")
+	}
+
+	if c.genesis.Block != genesisBlock() ||
+		c.genesis.Block.Hash() != genesisHash ||
+		c.genesis.Parent != nil ||
+		c.genesis.Height != 0 {
 		return errors.New("invalid genesis block")
 	}
 
-	if c.blocks[0].Hash() != genesisHash {
-		return errors.New("invalid genesis block hash")
+	genesisWork := calculateBlockChainWork(c.genesis.Block.Header.Target)
+
+	if c.genesis.ChainWork == nil ||
+		c.genesis.ChainWork.Cmp(genesisWork) != 0 {
+		return errors.New("invalid genesis block work")
 	}
 
-	for i, block := range c.blocks {
-		if i > 0 {
-			if err := validateTimestamp(
-				c.blocks[i-1].Header.Timestamp,
-				block.Header.Timestamp,
-			); err != nil {
-				return fmt.Errorf("block #%d: %w", i, err)
-			}
+	// Check all links and heights before consensus checks walk ancestors.
+
+	for hash, node := range c.blockIndex {
+		if node == nil {
+			return errors.New("nil block node in index")
 		}
 
-		if block.Header.Version != blockVersion {
-			return fmt.Errorf("block №%d: unsupported version %d", i, block.Header.Version)
+		if node.Block.Hash() != hash {
+			return fmt.Errorf("block node hash mismatch: expected %x, got %x", hash, node.Block.Hash())
 		}
 
-		if block.Header.DataHash != hashBytes([]byte(block.Data)) {
-			return fmt.Errorf("block №%d: invalid data hash", i)
+		if hash == genesisHash {
+			continue
 		}
 
-		var requiredTarget Target
+		if node.Parent == nil || c.blockIndex[node.Block.Header.PreviousHash] != node.Parent {
+			return fmt.Errorf("block %x has an invalid parent", hash)
+		}
+		if node.Height == 0 || node.Height-1 != node.Parent.Height {
+			return fmt.Errorf("block %x has an invalid height", hash)
+		}
+	}
 
-		if i == 0 {
-			requiredTarget = InitialTarget()
-		} else {
-			previousChain := Chain{
-				blocks: c.blocks[:i],
-			}
-
-			requiredTarget = previousChain.RequiredTarget()
+	expectedBest := c.genesis
+	for _, node := range c.blockIndex {
+		if node == c.genesis {
+			continue
+		}
+		if err := validateConsensus(node.Block, node.Parent); err != nil {
+			return fmt.Errorf("block #%d: %w", node.Height, err)
+		}
+		if node.Parent.ChainWork == nil || node.ChainWork == nil {
+			return fmt.Errorf("block node with hash %x has nil chain work", node.Block.Hash())
 		}
 
-		if block.Header.Target != requiredTarget {
-			return fmt.Errorf("block #%d: invalid target", i)
+		work := calculateBlockChainWork(node.Block.Header.Target)
+
+		expectedCumulativeWork := new(big.Int).Add(node.Parent.ChainWork, work)
+
+		if node.ChainWork.Cmp(expectedCumulativeWork) != 0 {
+			return fmt.Errorf("block node with hash %x has incorrect cumulative work", node.Block.Hash())
 		}
 
-		if !meetsTarget(block.Hash(), block.Header.Target) {
-			return fmt.Errorf("block №%d: invalid proof of work", i)
+		if node.ChainWork.Cmp(expectedBest.ChainWork) > 0 {
+			expectedBest = node
 		}
+	}
 
-		if i == 0 && block.Header.PreviousHash != (Hash{}) {
-			return fmt.Errorf("block №%d: invalid genesis previous hash", i)
-		}
+	indexedTip, exists := c.blockIndex[c.bestTip.Block.Hash()]
 
-		if i > 0 && block.Header.PreviousHash != c.blocks[i-1].Hash() {
-			return fmt.Errorf("block №%d: invalid previous hash", i)
-		}
+	if !exists || indexedTip != c.bestTip {
+		return errors.New("best tip is not in the block index")
+	}
+
+	if c.bestTip.ChainWork == nil ||
+		c.bestTip.ChainWork.Cmp(expectedBest.ChainWork) != 0 {
+		return errors.New("best tip has incorrect cumulative work")
 	}
 
 	return nil
 }
 
 func (c *Chain) RequiredTarget() Target {
-	nextHeight := len(c.blocks)
+	if c == nil || c.bestTip == nil {
+		return InitialTarget()
+	}
+	return requiredTarget(c.bestTip)
+}
 
-	if nextHeight <= RetargetInterval {
+func requiredTarget(parent *BlockNode) Target {
+	nextHeight := parent.Height + 1
+
+	if nextHeight <= uint64(RetargetInterval) {
 		return InitialTarget()
 	}
 
-	lastBlock := c.blocks[nextHeight-1]
-
-	if ((nextHeight - 1) % RetargetInterval) != 0 {
-		return lastBlock.Header.Target
+	if ((nextHeight - 1) % uint64(RetargetInterval)) != 0 {
+		return parent.Block.Header.Target
 	}
 
-	lastIndex := nextHeight - 1
-	firstIndex := lastIndex - RetargetInterval
+	first := parent
 
-	actualTimestamp := c.blocks[lastIndex].Header.Timestamp - c.blocks[firstIndex].Header.Timestamp
+	for range RetargetInterval {
+		first = first.Parent
+	}
 
-	return calculateNextTarget(lastBlock.Header.Target, actualTimestamp)
+	actualTimestamp := parent.Block.Header.Timestamp - first.Block.Header.Timestamp
+
+	return calculateNextTarget(parent.Block.Header.Target, actualTimestamp)
 }
 
-func (c *Chain) validateNextBlock(block Block) error {
-	previous := c.blocks[len(c.blocks)-1]
-
-	if block.Header.Version != blockVersion {
-		return fmt.Errorf("block №%d: unsupported version %d", len(c.blocks), block.Header.Version)
+func validateConsensus(block Block, parent *BlockNode) error {
+	if parent == nil {
+		return errors.New("parent block is nil")
 	}
 
-	if block.Header.PreviousHash != previous.Hash() {
-		return fmt.Errorf("block №%d: invalid previous hash", len(c.blocks))
+	if block.Header.Version != blockVersion {
+		return errors.New("unsupported block version")
+	}
+
+	if block.Header.PreviousHash != parent.Block.Hash() {
+		return errors.New("invalid previous hash")
 	}
 
 	if block.Header.DataHash != hashBytes([]byte(block.Data)) {
-		return fmt.Errorf("block №%d: invalid data hash", len(c.blocks))
+		return errors.New("invalid data hash")
 	}
 
 	if err := validateTimestamp(
-		previous.Header.Timestamp,
+		parent.Block.Header.Timestamp,
 		block.Header.Timestamp,
 	); err != nil {
 		return err
@@ -200,14 +273,14 @@ func (c *Chain) validateNextBlock(block Block) error {
 		return err
 	}
 
-	requiredTarget := c.RequiredTarget()
+	requiredTarget := requiredTarget(parent)
 
 	if block.Header.Target != requiredTarget {
-		return fmt.Errorf("block №%d: invalid target", len(c.blocks))
+		return errors.New("invalid target")
 	}
 
 	if !meetsTarget(block.Hash(), block.Header.Target) {
-		return fmt.Errorf("block №%d: invalid proof of work", len(c.blocks))
+		return errors.New("invalid proof of work")
 	}
 
 	return nil

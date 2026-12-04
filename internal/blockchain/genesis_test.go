@@ -20,7 +20,7 @@ func TestGenesisBlock(t *testing.T) {
 			genesis.Header.Target,
 		)
 	}
-} 
+}
 
 func TestNewChainContainsOnlyGenesis(t *testing.T) {
 	chain, err := NewChain()
@@ -36,7 +36,7 @@ func TestNewChainContainsOnlyGenesis(t *testing.T) {
 		)
 	}
 
-	if got := chain.blocks[0]; got != genesisBlock() {
+	if got := chain.Blocks()[0]; got != genesisBlock() {
 		t.Fatalf("first block is not the canonical genesis block")
 	}
 }
